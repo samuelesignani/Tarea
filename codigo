@@ -1,0 +1,160 @@
+# -- Setup
+!pip -q install pulp
+import pandas as pd
+import pulp as pl
+
+# -- 1) Carga de CSV con separador ';'
+proveedores      = pd.read_csv('proveedores.csv', sep=';')          # Proveedor;CapacidadSemanal
+clientes         = pd.read_csv('clientes.csv', sep=';')             # Cliente;CosteInventario;CapacidadAlmacen;InventarioInicial;CosteRotura
+camiones         = pd.read_csv('camiones.csv', sep=';')             # CapacidadPalesPorCamion;CosteFijoPorCamion
+costes_transp    = pd.read_csv('costes_transporte.csv', sep=';')    # Proveedor;Cliente;CosteUnitario
+demanda_minima   = pd.read_csv('demanda_minima.csv', sep=';')       # Cliente;Semana;DemandaMinima
+demanda_maxima   = pd.read_csv('demanda_maxima.csv', sep=';')       # Cliente;Semana;DemandaMaxima
+
+# -- 2) Conjuntos
+I = proveedores['Proveedor'].unique().tolist()         # proveedores
+J = clientes['Cliente'].unique().tolist()              # clientes
+T = sorted(set(demanda_minima['Semana']).union(demanda_maxima['Semana']))  # semanas
+
+# Camiones: tu archivo no tiene tipos, así que modelamos 1 tipo genérico
+K = ['CAMION_UNICO']
+
+# -- 3) Parámetros
+cap_prov = proveedores.set_index('Proveedor')['CapacidadSemanal'].to_dict()
+
+h  = clientes.set_index('Cliente')['CosteInventario'].to_dict()
+WR = clientes.set_index('Cliente')['CapacidadAlmacen'].to_dict()
+AR0 = clientes.set_index('Cliente')['InventarioInicial'].to_dict()
+v  = clientes.set_index('Cliente')['CosteRotura'].to_dict()
+
+# Único tipo de camión: tomamos la primera fila (o media si hubiera varias)
+B = float(camiones['CapacidadPalesPorCamion'].iloc[0])   # capacidad por camión (palets)
+g = float(camiones['CosteFijoPorCamion'].iloc[0])        # coste fijo por camión
+
+# Coste de transporte por ruta
+d_ij = {(r['Proveedor'], r['Cliente']): float(r['CosteUnitario']) for _, r in costes_transp.iterrows()}
+
+# Demandas mínima y máxima
+E = {(r['Cliente'], int(r['Semana'])): float(r['DemandaMinima']) for _, r in demanda_minima.iterrows()}
+F = {(r['Cliente'], int(r['Semana'])): float(r['DemandaMaxima']) for _, r in demanda_maxima.iterrows()}
+
+# -- 4) Modelo
+mdl = pl.LpProblem("Planificacion_Logistica", pl.LpMinimize)
+
+# Variables
+# Q[i,j,t] = palets enviados proveedor i -> cliente j en semana t
+Q = pl.LpVariable.dicts("Q", (I, J, T), lowBound=0, cat=pl.LpContinuous)
+
+# Z[i,j,t] = nº camiones (del tipo único) en ruta i->j semana t (enteros)
+Z = pl.LpVariable.dicts("Z", (I, J, T), lowBound=0, cat=pl.LpInteger)
+
+# AR[j,t] = inventario en cliente j al final de semana t
+AR = pl.LpVariable.dicts("AR", (J, T), lowBound=0, cat=pl.LpContinuous)
+
+# S[j,t] = demanda servida
+S = pl.LpVariable.dicts("S", (J, T), lowBound=0, cat=pl.LpContinuous)
+
+# SHORT[j,t] = parte no servida de la demanda máxima (para penalización)
+SHORT = pl.LpVariable.dicts("SHORT", (J, T), lowBound=0, cat=pl.LpContinuous)
+
+# -- 5) Función objetivo: transporte + fijo camiones + inventario + rotura
+mdl += (
+    # transporte
+    pl.lpSum(d_ij[(i,j)] * Q[i][j][t] for i in I for j in J for t in T if (i,j) in d_ij)
+    +
+    # camiones (coste fijo por camión)
+    pl.lpSum(g * Z[i][j][t] for i in I for j in J for t in T)
+    +
+    # inventario
+    pl.lpSum(h[j] * AR[j][t] for j in J for t in T)
+    +
+    # rotura (no atendido respecto a DemandaMaxima)
+    pl.lpSum(v[j] * SHORT[j][t] for j in J for t in T)
+)
+
+# -- 6) Restricciones
+
+# 6.1 Capacidad de proveedor por semana
+for i in I:
+    for t in T:
+        mdl += pl.lpSum(Q[i][j][t] for j in J) <= cap_prov[i], f"cap_proveedor_{i}_{t}"
+
+# 6.2 Capacidad de camiones por ruta y semana: Q[i,j,t] ≤ B * Z[i,j,t]
+for i in I:
+    for j in J:
+        for t in T:
+            mdl += Q[i][j][t] <= B * Z[i][j][t], f"cap_camion_{i}_{j}_{t}"
+
+# 6.3 Demanda mínima y máxima, y definición de SHORT: S + SHORT = F
+for j in J:
+    for t in T:
+        mdl += S[j][t] >= E[(j,t)], f"dem_min_{j}_{t}"
+        mdl += S[j][t] <= F[(j,t)], f"dem_max_{j}_{t}"
+        mdl += S[j][t] + SHORT[j][t] == F[(j,t)], f"short_def_{j}_{t}"
+
+# 6.4 Balance inventario: AR[j,t] = AR[j,t-1] + Σ_i Q[i,j,t] - S[j,t]
+for j in J:
+    for idx, t in enumerate(T):
+        incoming = pl.lpSum(Q[i][j][t] for i in I)
+        if idx == 0:
+            mdl += AR[j][t] == AR0[j] + incoming - S[j][t], f"balance_{j}_{t}"
+        else:
+            t_prev = T[idx-1]
+            mdl += AR[j][t] == AR[j][t_prev] + incoming - S[j][t], f"balance_{j}_{t}"
+
+# 6.5 Capacidad de almacén
+for j in J:
+    for t in T:
+        mdl += AR[j][t] <= WR[j], f"almacen_{j}_{t}"
+
+# -- 7) Resolver
+mdl.solve(pl.PULP_CBC_CMD(msg=False))
+print("Estado:", pl.LpStatus[mdl.status])
+print("Coste total:", pl.value(mdl.objective))
+
+# -- 8) Resultados y desglose
+# Envíos Q
+rows = []
+for i in I:
+    for j in J:
+        for t in T:
+            val = Q[i][j][t].value()
+            if val and val > 1e-6:
+                rows.append([i, j, t, val])
+df_Q = pd.DataFrame(rows, columns=["Proveedor","Cliente","Semana","Palets"])
+display(df_Q.head())
+
+# Camiones Z
+rows = []
+for i in I:
+    for j in J:
+        for t in T:
+            val = Z[i][j][t].value()
+            if val and val > 1e-6:
+                rows.append([i, j, t, val])
+df_Z = pd.DataFrame(rows, columns=["Proveedor","Cliente","Semana","Camiones"])
+display(df_Z.head())
+
+# Demanda servida, inventario y rotura
+rows_S, rows_AR, rows_SH = [], [], []
+for j in J:
+    for t in T:
+        rows_S.append([j, t, S[j][t].value()])
+        rows_AR.append([j, t, AR[j][t].value()])
+        rows_SH.append([j, t, SHORT[j][t].value()])
+df_S  = pd.DataFrame(rows_S,  columns=["Cliente","Semana","DemandaServida"])
+df_AR = pd.DataFrame(rows_AR, columns=["Cliente","Semana","Inventario"])
+df_SH = pd.DataFrame(rows_SH, columns=["Cliente","Semana","NoServidoSobreMax"])
+display(df_S.head(), df_AR.head(), df_SH.head())
+
+# Desglose de costes
+coste_transporte = sum(d_ij[(i,j)] * (Q[i][j][t].value() or 0) for i in I for j in J for t in T if (i,j) in d_ij)
+coste_camiones   = sum(g * (Z[i][j][t].value() or 0) for i in I for j in J for t in T)
+coste_inventario = sum(h[j] * (AR[j][t].value() or 0) for j in J for t in T)
+coste_rotura     = sum(v[j] * (SHORT[j][t].value() or 0) for j in J for t in T)
+
+print("Coste transporte:", coste_transporte)
+print("Coste camiones:", coste_camiones)
+print("Coste inventario:", coste_inventario)
+print("Coste rotura (respecto a DemandaMaxima):", coste_rotura)
+print("Suma desglose:", coste_transporte + coste_camiones + coste_inventario + coste_rotura)
